@@ -10,6 +10,8 @@ import { useGoogleLogin } from "@react-oauth/google";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { motion } from "framer-motion";
+import { Loader2 } from "lucide-react";
+import { getApiUrl } from "@/lib/site";
 
 const containerVariants = {
   hidden: { opacity: 0 },
@@ -29,81 +31,130 @@ const itemVariants = {
 export default function Login() {
   const router = useRouter();
   const [error, setError] = useState<string | null>(null);
-  const [isLoading, setIsLoading] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isGoogleLoading, setIsGoogleLoading] = useState(false);
+  const isAnyLoading = isSubmitting || isGoogleLoading;
   
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
 
-  const apiUrl = process.env.NEXT_PUBLIC_API_URL || "/api";
-
   const handleStandardLogin = async (e: React.FormEvent) => {
     e.preventDefault();
-    setIsLoading(true);
+    setIsSubmitting(true);
     setError(null);
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 20000);
+
     try {
       const formData = new URLSearchParams();
-      formData.append("username", email);
+      formData.append("username", email.trim());
       formData.append("password", password);
 
+      const apiUrl = getApiUrl();
       const res = await fetch(`${apiUrl}/token`, {
         method: "POST",
         headers: {
           "Content-Type": "application/x-www-form-urlencoded",
         },
         body: formData.toString(),
+        signal: controller.signal,
       });
+
+      clearTimeout(timeoutId);
 
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}));
-        throw new Error(errData.detail || "Invalid email or password");
+        if (res.status === 401) {
+          throw new Error(errData.detail || "Invalid email or password");
+        }
+        if (res.status === 502 || res.status === 503 || res.status === 504) {
+          throw new Error("The backend server is waking up or temporarily unavailable. Please try again in 15-20 seconds.");
+        }
+        throw new Error(errData.detail || `Server error (${res.status}). Please try again shortly.`);
       }
 
       const data = await res.json();
+      if (!data.access_token) {
+        throw new Error("No access token received from server");
+      }
       localStorage.setItem("token", data.access_token);
       router.push("/dashboard");
-    } catch (err) {
+    } catch (err: unknown) {
+      clearTimeout(timeoutId);
       if (err instanceof Error) {
-        setError(err.message);
+        if (err.name === "AbortError") {
+          setError("Request timed out. The backend server might be starting up from cold sleep (Render free tier). Please wait a few seconds and try again.");
+        } else if (err.message.includes("Failed to fetch") || err.message.includes("NetworkError")) {
+          setError("Unable to connect to the Citexa server. Please check your internet connection or verify the backend is online.");
+        } else {
+          setError(err.message);
+        }
       } else {
-        setError("An error occurred");
+        setError("An error occurred during login. Please try again.");
       }
     } finally {
-      setIsLoading(false);
+      setIsSubmitting(false);
     }
   };
 
   const googleLogin = useGoogleLogin({
     onSuccess: async (tokenResponse) => {
-      setIsLoading(true);
+      setIsGoogleLoading(true);
       setError(null);
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 20000);
+
       try {
+        const apiUrl = getApiUrl();
         const res = await fetch(`${apiUrl}/auth/google`, {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
           },
           body: JSON.stringify({ token: tokenResponse.access_token }),
+          signal: controller.signal,
         });
 
+        clearTimeout(timeoutId);
+
         if (!res.ok) {
-          throw new Error("Failed to authenticate with Google");
+          const errData = await res.json().catch(() => ({}));
+          if (res.status === 502 || res.status === 503 || res.status === 504) {
+            throw new Error("The backend server is waking up or temporarily unavailable. Please try again shortly.");
+          }
+          throw new Error(errData.detail || "Failed to authenticate with Google");
         }
 
         const data = await res.json();
+        if (!data.access_token) {
+          throw new Error("No access token received from server");
+        }
         localStorage.setItem("token", data.access_token);
         router.push("/dashboard");
-      } catch (err) {
+      } catch (err: unknown) {
+        clearTimeout(timeoutId);
         if (err instanceof Error) {
-          setError(err.message);
+          if (err.name === "AbortError") {
+            setError("Google sign-in timed out waiting for the server. Please try again in a few moments.");
+          } else if (err.message.includes("Failed to fetch") || err.message.includes("NetworkError")) {
+            setError("Unable to connect to the Citexa server. Please check your internet connection or verify the backend is online.");
+          } else {
+            setError(err.message);
+          }
         } else {
-          setError("An error occurred");
+          setError("An error occurred during Google sign-in");
         }
       } finally {
-        setIsLoading(false);
+        setIsGoogleLoading(false);
       }
     },
-    onError: () => {
-      setError("Google Login Failed");
+    onError: (err) => {
+      setError(err?.error_description || "Google Login Failed");
+      setIsGoogleLoading(false);
+    },
+    onNonOAuthError: () => {
+      setError("Google popup was closed or blocked by browser");
+      setIsGoogleLoading(false);
     },
   });
 
@@ -199,8 +250,19 @@ export default function Login() {
               </motion.div>
               
               <motion.div variants={itemVariants}>
-                <Button type="submit" className="w-full h-11 text-base shadow-[0_0_15px_rgba(var(--primary),0.3)] hover:shadow-[0_0_25px_rgba(var(--primary),0.5)] transition-all" disabled={isLoading}>
-                  {isLoading ? "Signing In..." : "Sign In"}
+                <Button 
+                  type="submit" 
+                  className="w-full h-11 text-base shadow-[0_0_15px_rgba(var(--primary),0.3)] hover:shadow-[0_0_25px_rgba(var(--primary),0.5)] transition-all flex items-center justify-center gap-2" 
+                  disabled={isAnyLoading}
+                >
+                  {isSubmitting ? (
+                    <>
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                      <span>Signing In...</span>
+                    </>
+                  ) : (
+                    <span>Sign In</span>
+                  )}
                 </Button>
               </motion.div>
               
@@ -216,19 +278,31 @@ export default function Login() {
               <motion.div variants={itemVariants}>
                 <Button 
                   variant="outline" 
-                  className="w-full h-11 border-white/10 bg-background/50 hover:bg-white/5 transition-colors"
-                  onClick={() => googleLogin()}
-                  disabled={isLoading}
+                  className="w-full h-11 border-white/10 bg-background/50 hover:bg-white/5 transition-colors flex items-center justify-center gap-2"
+                  onClick={() => {
+                    setError(null);
+                    googleLogin();
+                  }}
+                  disabled={isAnyLoading}
                   type="button"
                 >
-                  <svg className="mr-2 h-4 w-4" viewBox="0 0 24 24">
-                    <path d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" fill="#4285F4" />
-                    <path d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" fill="#34A853" />
-                    <path d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z" fill="#FBBC05" />
-                    <path d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z" fill="#EA4335" />
-                    <path d="M1 1h22v22H1z" fill="none" />
-                  </svg>
-                  {isLoading ? "Signing in..." : "Google"}
+                  {isGoogleLoading ? (
+                    <>
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                      <span>Signing in...</span>
+                    </>
+                  ) : (
+                    <>
+                      <svg className="h-4 w-4" viewBox="0 0 24 24">
+                        <path d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" fill="#4285F4" />
+                        <path d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" fill="#34A853" />
+                        <path d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z" fill="#FBBC05" />
+                        <path d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z" fill="#EA4335" />
+                        <path d="M1 1h22v22H1z" fill="none" />
+                      </svg>
+                      <span>Google</span>
+                    </>
+                  )}
                 </Button>
               </motion.div>
             </motion.form>
