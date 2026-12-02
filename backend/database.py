@@ -50,7 +50,16 @@ def _initialize_db():
                 pool_pre_ping=True,
                 pool_size=5,
                 max_overflow=10,
-                connect_args={"connect_timeout": 5}
+                # lock_timeout: an ALTER TABLE waiting on a lock held by another instance errors out
+                # instead of hanging forever. TCP keepalives drop connections that silently die.
+                connect_args={
+                    "connect_timeout": 5,
+                    "options": "-c lock_timeout=10000",
+                    "keepalives": 1,
+                    "keepalives_idle": 30,
+                    "keepalives_interval": 10,
+                    "keepalives_count": 3,
+                }
             )
             last_error = None
             for attempt in range(1, attempts + 1):

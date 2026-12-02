@@ -13,9 +13,9 @@ if current_dir not in sys.path:
 import models, schemas, database, crud, auth
 import httpx
 import secrets
+import threading
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
+def _init_database():
     try:
         models.Base.metadata.create_all(bind=database.engine)
         from sqlalchemy import inspect, text
@@ -56,11 +56,16 @@ async def lifespan(app: FastAPI):
                     conn.execute(text("ALTER TABLE contact_messages ADD COLUMN source VARCHAR DEFAULT 'contact'"))
         except Exception as mig_err:
             print(f"DATABASE AUTO-MIGRATION WARNING: Failed to auto-migrate. Error: {mig_err}")
-    except RuntimeError:
-        # Database unreachable: stop the app so the deploy fails visibly instead of running without data
-        raise
     except Exception as db_err:
-        print(f"DATABASE INITIALIZATION WARNING: Failed to initialize database tables on startup. Error: {db_err}")
+        print(f"DATABASE INITIALIZATION ERROR: Failed to initialize database tables. Error: {db_err}", flush=True)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Uvicorn only opens the port after startup finishes, and Render fails a deploy (and hangs a
+    # waking free instance) when the port isn't open in time. A slow or locked database must never
+    # block that, so schema setup runs in the background and requests wait for the DB on their own.
+    threading.Thread(target=_init_database, name="db-init", daemon=True).start()
     yield
 
 app = FastAPI(title="Citexa API", lifespan=lifespan)
@@ -95,7 +100,9 @@ def read_root():
 @app.get("/health")
 def health_check():
     # Reports which database engine is in use so a silent SQLite deployment is easy to spot
-    return {"status": "ok", "database": database.engine.dialect.name}
+    # Never blocks on the database, so Render's health check passes while it is still connecting
+    engine = database._engine
+    return {"status": "ok", "database": engine.dialect.name if engine is not None else "initializing"}
 
 @app.post("/users", response_model=schemas.User)
 def create_user(user: schemas.UserCreate, db: Session = Depends(database.get_db)):
